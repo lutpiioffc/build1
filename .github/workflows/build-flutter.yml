@@ -1,4 +1,5 @@
 name: Build APK (Flutter / raylib / Godot / Unity)
+run-name: Build ${{ github.event.inputs.jobId }}
 
 # Payload (JSON) yang dikirim bot lewat workflow_dispatch:
 #   engine        : flutter (default) | raylib | godot | unity
