@@ -155,23 +155,6 @@ jobs:
           mv "$ROOT" work
 
       # ---------------------------------------------------------------- FLUTTER
-      - name: Siapkan project web2apk
-        if: steps.p.outputs.mode == 'url'
-        env:
-          URL: ${{ steps.p.outputs.url }}
-          APP_NAME: ${{ steps.p.outputs.appName }}
-          ICON_URL: ${{ steps.p.outputs.iconUrl }}
-        run: |
-          esc() { printf '%s' "$1" | sed -e 's/[\/&|\\]/\\&/g'; }
-          cp -r template work
-          sed -i "s|WEB_URL|$(esc "$URL")|g" work/lib/config.dart
-          sed -i "s|APP_NAME|$(esc "$APP_NAME")|g" work/lib/config.dart
-          sed -i "s|android:label=\"[^\"]*\"|android:label=\"$(esc "$APP_NAME")\"|" work/android/app/src/main/AndroidManifest.xml
-          if [ -n "$ICON_URL" ]; then
-            mkdir -p work/assets
-            curl -fsSL -o work/assets/icon.png "$ICON_URL"
-          fi
-
       - name: Setup Flutter
         if: steps.p.outputs.engine == 'flutter'
         uses: subosito/flutter-action@v2
@@ -179,6 +162,152 @@ jobs:
           flutter-version: '3.35.7'
           channel: stable
           cache: true
+
+      - name: Siapkan project web2apk
+        if: steps.p.outputs.mode == 'url'
+        env:
+          URL: ${{ steps.p.outputs.url }}
+          APP_NAME: ${{ steps.p.outputs.appName }}
+          ICON_URL: ${{ steps.p.outputs.iconUrl }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          flutter create --platforms android --org com.web2apk --project-name webapp work
+          cd work
+          rm -rf test
+          flutter pub add webview_flutter url_launcher
+
+          cat > ../web2apk.py <<'PY'
+          import hashlib, html, json, os, re
+          from pathlib import Path
+
+          url = os.environ["URL"]
+          name = os.environ["APP_NAME"].strip() or "MyApp"
+
+          def dart(v):
+              return json.dumps(v, ensure_ascii=False).replace("$", "\\$")
+
+          main = """import 'package:flutter/material.dart';
+          import 'package:url_launcher/url_launcher.dart';
+          import 'package:webview_flutter/webview_flutter.dart';
+
+          const appName = __NAME__;
+          const startUrl = __URL__;
+
+          void main() => runApp(const MaterialApp(
+                title: appName,
+                debugShowCheckedModeBanner: false,
+                home: WebPage(),
+              ));
+
+          class WebPage extends StatefulWidget {
+            const WebPage({super.key});
+            @override
+            State<WebPage> createState() => _WebPageState();
+          }
+
+          class _WebPageState extends State<WebPage> {
+            late final WebViewController controller;
+            int progress = 0;
+            bool failed = false;
+
+            @override
+            void initState() {
+              super.initState();
+              controller = WebViewController()
+                ..setJavaScriptMode(JavaScriptMode.unrestricted)
+                ..setNavigationDelegate(NavigationDelegate(
+                  onPageStarted: (_) => setState(() => failed = false),
+                  onProgress: (p) => setState(() => progress = p),
+                  onWebResourceError: (e) {
+                    if (e.isForMainFrame ?? false) setState(() => failed = true);
+                  },
+                  onNavigationRequest: (request) {
+                    final uri = Uri.tryParse(request.url);
+                    if (uri == null || ['http', 'https', 'about', 'data'].contains(uri.scheme)) {
+                      return NavigationDecision.navigate;
+                    }
+                    launchUrl(uri, mode: LaunchMode.externalApplication)
+                        .catchError((_) => false);
+                    return NavigationDecision.prevent;
+                  },
+                ))
+                ..loadRequest(Uri.parse(startUrl));
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              return PopScope(
+                canPop: false,
+                onPopInvokedWithResult: (didPop, _) async {
+                  if (didPop) return;
+                  if (await controller.canGoBack()) {
+                    await controller.goBack();
+                  } else {
+                    await SystemNavigator.pop();
+                  }
+                },
+                child: Scaffold(
+                  body: SafeArea(
+                    child: Stack(children: [
+                      WebViewWidget(controller: controller),
+                      if (progress < 100) LinearProgressIndicator(value: progress / 100),
+                      if (failed)
+                        ColoredBox(
+                          color: Colors.white,
+                          child: Center(
+                            child: FilledButton(
+                              onPressed: () {
+                                setState(() => failed = false);
+                                controller.loadRequest(Uri.parse(startUrl));
+                              },
+                              child: const Text('Gagal memuat. Coba lagi'),
+                            ),
+                          ),
+                        ),
+                    ]),
+                  ),
+                ),
+              );
+            }
+          }
+          """
+          main = main.replace("import 'package:url_launcher", "import 'package:flutter/services.dart';\nimport 'package:url_launcher")
+          main = main.replace("__NAME__", dart(name)).replace("__URL__", dart(url))
+          Path("lib/main.dart").write_text(main, encoding="utf-8")
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          x = manifest.read_text(encoding="utf-8")
+          label = html.escape(name.replace("\\", "").replace("'", "\u2019"))
+          if label.startswith(("@", "?")):
+              label = "\\" + label
+          x = re.sub(r'android:label="[^"]*"', lambda m: 'android:label="' + label + '"', x, count=1)
+          x = x.replace("<application", '<uses-permission android:name="android.permission.INTERNET"/>\n    <application', 1)
+          manifest.write_text(x, encoding="utf-8")
+
+          # package unik per website + nama, supaya APK beda tidak saling menimpa
+          app_id = "com.web2apk.a" + hashlib.sha1((url + name).encode()).hexdigest()[:10]
+          gradle = Path("android/app/build.gradle.kts")
+          g, n = re.subn(r'applicationId = "[^"]*"', 'applicationId = "' + app_id + '"', gradle.read_text())
+          if n != 1:
+              raise SystemExit("applicationId tidak ditemukan")
+          gradle.write_text(g)
+          PY
+          python3 ../web2apk.py
+
+          if [ -n "$ICON_URL" ]; then
+            mkdir -p assets
+            RE='^https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/?]+)$'
+            if [[ "$ICON_URL" =~ $RE ]]; then
+              # lewat gh supaya repo private juga bisa
+              gh release download "${BASH_REMATCH[2]}" -R "${BASH_REMATCH[1]}" -p "${BASH_REMATCH[3]}" -O icon.raw
+            else
+              curl -fsSL -o icon.raw "$ICON_URL"
+            fi
+            convert 'icon.raw[0]' -resize '1024x1024^' -gravity center -extent 1024x1024 PNG32:assets/icon.png
+            printf '%s\n' 'flutter_launcher_icons:' '  android: true' '  image_path: assets/icon.png' > flutter_launcher_icons.yaml
+            flutter pub add dev:flutter_launcher_icons
+            dart run flutter_launcher_icons
+          fi
 
       - name: Build APK (Flutter)
         if: steps.p.outputs.engine == 'flutter'
