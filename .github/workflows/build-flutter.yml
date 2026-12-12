@@ -375,25 +375,31 @@ jobs:
             RE='^https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/?]+)$'
             if [[ "$ICON_URL" =~ $RE ]]; then
               # lewat gh supaya repo private juga bisa
-              gh release download "${BASH_REMATCH[2]}" -R "${BASH_REMATCH[1]}" -p "${BASH_REMATCH[3]}" -O icon.raw
+              gh release download "${BASH_REMATCH[2]}" -R "${BASH_REMATCH[1]}" -p "${BASH_REMATCH[3]}" -O icon_input
             else
-              curl -fsSL -o icon.raw "$ICON_URL"
+              curl -fsSL -o icon_input "$ICON_URL"
             fi
+            file icon_input || true
             # ImageMagick tidak selalu terpasang di runner (ubuntu-latest terbaru tidak menyertakannya)
             if ! command -v convert > /dev/null && ! command -v magick > /dev/null; then
               if [ "$RUNNER_OS" = "macOS" ]; then
                 brew install imagemagick
               else
-                sudo apt-get update -qq
-                sudo apt-get install -y -qq imagemagick
+                sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get update -qq
+                sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq imagemagick
               fi
             fi
             IM=convert
             command -v convert > /dev/null || IM=magick
-            $IM 'icon.raw[0]' -resize '1024x1024^' -gravity center -extent 1024x1024 PNG32:assets/icon.png
-            printf '%s\n' 'flutter_launcher_icons:' "  $PLATFORM: true" '  image_path: assets/icon.png' '  remove_alpha_ios: true' > flutter_launcher_icons.yaml
-            flutter pub add dev:flutter_launcher_icons
-            dart run flutter_launcher_icons
+            # kalau icon gagal diproses, build tetap lanjut dengan icon bawaan Flutter (alasannya tertulis di log)
+            if $IM 'icon_input[0]' -resize '1024x1024^' -gravity center -extent 1024x1024 PNG32:assets/icon.png \
+               && printf '%s\n' 'flutter_launcher_icons:' "  $PLATFORM: true" '  image_path: assets/icon.png' '  remove_alpha_ios: true' > flutter_launcher_icons.yaml \
+               && flutter pub add dev:flutter_launcher_icons \
+               && dart run flutter_launcher_icons; then
+              echo "Icon terpasang"
+            else
+              echo "::warning::Icon gagal diproses, memakai icon bawaan Flutter"
+            fi
           fi
 
       - name: Build APK (Flutter)
@@ -461,13 +467,4 @@ jobs:
           echo "APK_PATH=$PWD/${APK#./}" >> "$GITHUB_ENV"
 
       # ------------------------------------------------------------------ GODOT
-      # Project harus punya export_presets.cfg dengan preset Android
-      - name: Install Godot + export templates
-        if: steps.p.outputs.engine == 'godot'
-        env:
-          GV: ${{ steps.p.outputs.godotVersion }}
-        run: |
-          TAG="${GV}-stable"
-          BASE="https://github.com/godotengine/godot/releases/download/${TAG}"
-          curl -fsSL -o godot.zip "$BASE/Godot_v${TAG}_linux.x86_64.zip"
-          curl -fsSL -o tp
+      
