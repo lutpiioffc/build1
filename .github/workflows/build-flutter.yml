@@ -467,7 +467,7 @@ jobs:
           echo "APK_PATH=$PWD/${APK#./}" >> "$GITHUB_ENV"
 
       # ------------------------------------------------------------------ GODOT
-            # Project harus punya export_presets.cfg dengan preset Android
+            # export_presets.cfg dibuat otomatis kalau project belum punya
       - name: Install Godot + export templates
         if: steps.p.outputs.engine == 'godot'
         env:
@@ -505,8 +505,53 @@ jobs:
           BUILD_TYPE: ${{ steps.p.outputs.buildType }}
           PRESET: ${{ steps.p.outputs.preset }}
         run: |
+          # Kalau project tidak menyertakan export_presets.cfg, buat otomatis preset Android standar
           if [ ! -f work/export_presets.cfg ]; then
-            echo "::error::export_presets.cfg tidak ada. Buat preset Android di Godot lalu commit file itu."; exit 1
+            echo "::warning::export_presets.cfg tidak ada di project, membuat preset Android otomatis (nama: $PRESET)"
+            PKG="com.lutpii.g$(printf '%s' "${{ github.event.inputs.jobId }}" | tr -dc 'a-z0-9' | cut -c1-12)"
+            cat > work/export_presets.cfg <<EOF
+          [preset.0]
+
+          name="$PRESET"
+          platform="Android"
+          runnable=true
+          advanced_options=false
+          dedicated_server=false
+          custom_features=""
+          export_filter="all_resources"
+          include_filter=""
+          exclude_filter=""
+          export_path=""
+          encryption_include_filters=""
+          encryption_exclude_filters=""
+          encrypt_pck=false
+          encrypt_directory=false
+
+          [preset.0.options]
+
+          custom_template/debug=""
+          custom_template/release=""
+          gradle_build/use_gradle_build=false
+          architectures/armeabi-v7a=true
+          architectures/arm64-v8a=true
+          architectures/x86=false
+          architectures/x86_64=false
+          version/code=1
+          version/name="1.0"
+          package/unique_name="$PKG"
+          package/name=""
+          package/signed=true
+          package/app_category=2
+          package/show_as_launcher_app=false
+          launcher_icons/main_192x192=""
+          launcher_icons/adaptive_foreground_432x432=""
+          launcher_icons/adaptive_background_432x432=""
+          screen/immersive_mode=true
+          permissions/internet=true
+          EOF
+          fi
+          if ! grep -q "^name=\"$PRESET\"" work/export_presets.cfg; then
+            echo "::error::Preset '$PRESET' tidak ditemukan di export_presets.cfg (cek nama preset)."; exit 1
           fi
           mkdir -p godot_out
           export GODOT_ANDROID_KEYSTORE_RELEASE_PATH="$SIGN_KS"
