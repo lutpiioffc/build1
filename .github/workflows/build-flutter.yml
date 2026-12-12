@@ -379,7 +379,18 @@ jobs:
             else
               curl -fsSL -o icon.raw "$ICON_URL"
             fi
-            convert 'icon.raw[0]' -resize '1024x1024^' -gravity center -extent 1024x1024 PNG32:assets/icon.png
+            # ImageMagick tidak selalu terpasang di runner (ubuntu-latest terbaru tidak menyertakannya)
+            if ! command -v convert > /dev/null && ! command -v magick > /dev/null; then
+              if [ "$RUNNER_OS" = "macOS" ]; then
+                brew install imagemagick
+              else
+                sudo apt-get update -qq
+                sudo apt-get install -y -qq imagemagick
+              fi
+            fi
+            IM=convert
+            command -v convert > /dev/null || IM=magick
+            $IM 'icon.raw[0]' -resize '1024x1024^' -gravity center -extent 1024x1024 PNG32:assets/icon.png
             printf '%s\n' 'flutter_launcher_icons:' "  $PLATFORM: true" '  image_path: assets/icon.png' '  remove_alpha_ios: true' > flutter_launcher_icons.yaml
             flutter pub add dev:flutter_launcher_icons
             dart run flutter_launcher_icons
@@ -459,14 +470,4 @@ jobs:
           TAG="${GV}-stable"
           BASE="https://github.com/godotengine/godot/releases/download/${TAG}"
           curl -fsSL -o godot.zip "$BASE/Godot_v${TAG}_linux.x86_64.zip"
-          curl -fsSL -o tpl.tpz "$BASE/Godot_v${TAG}_export_templates.tpz"
-          unzip -q godot.zip -d godot_bin
-          sudo install -m 755 "godot_bin/Godot_v${TAG}_linux.x86_64" /usr/local/bin/godot
-          TPL_DIR="$HOME/.local/share/godot/export_templates/${GV}.stable"
-          mkdir -p "$TPL_DIR"
-          unzip -q tpl.tpz -d tpl
-          mv tpl/templates/* "$TPL_DIR/"
-
-          MM=$(echo "$GV" | cut -d. -f1,2)
-          mkdir -p "$HOME/.config/godot"
-          for f in "editor_settings-4.tres" "editor_settings
+          curl -fsSL -o tp
