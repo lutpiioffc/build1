@@ -401,7 +401,21 @@ jobs:
               echo "::warning::Icon gagal diproses, memakai icon bawaan Flutter"
             fi
           fi
-
+          
+      - name: Patch Gradle wrapper (Flutter Android)
+        if: steps.p.outputs.engine == 'flutter' && steps.p.outputs.platform == 'android' && steps.p.outputs.mode == 'zip'
+        working-directory: work
+        run: |
+          W=android/gradle/wrapper/gradle-wrapper.properties
+          if [ -f "$W" ]; then
+            sed -i -E 's#gradle-[0-9.]+-(all|bin)\.zip#gradle-8.14-all.zip#' "$W"
+            grep distributionUrl "$W"
+          fi
+          # AGP 9+ butuh DSL baru; turunkan ke 8.11.1 kalau project memakainya
+          for f in android/settings.gradle.kts android/settings.gradle; do
+            [ -f "$f" ] && sed -i -E 's#(com\.android\.application"?\)? *version *"?)9\.[0-9.]+#\18.11.1#' "$f"
+          done
+          
       - name: Build APK (Flutter)
         if: steps.p.outputs.engine == 'flutter' && steps.p.outputs.platform == 'android'
         working-directory: work
