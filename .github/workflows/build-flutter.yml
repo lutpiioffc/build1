@@ -1,289 +1,232 @@
-name: Build APK (Flutter / raylib / Godot / Unity)
-run-name: Build ${{ github.event.inputs.jobId }}
+name: Build Flutter APK
 
-# Payload (JSON) yang dikirim bot lewat workflow_dispatch:
-#   engine        : flutter (default) | raylib | godot | unity
-#   mode          : zip (default) | url   (url = web2apk, khusus flutter)
-#   url           : link zip project (atau URL website kalau mode url)
-#   buildType     : release (default) | debug
-#   appName, iconUrl : khusus web2apk
-#   preset        : nama export preset Godot (default "Android")
-#   godotVersion  : versi Godot 4.x (default "4.3")
-#   platform      : android (default) | windows | linux | macos | ios
-#                   selain android hanya untuk engine flutter, dan selalu build release
+# Kontrak dengan bot (server.js):
+#   inputs : jobId, userId, payload (JSON string)
 #
-# Secrets opsional:
-#   KEYSTORE_B64, KEYSTORE_PASS, KEY_ALIAS, KEY_PASS : signing release
-#   UNITY_LICENSE (isi file .ulf) / UNITY_SERIAL, UNITY_EMAIL, UNITY_PASSWORD : khusus Unity
+#   Build ZIP     -> payload: { mode:"zip", url|zipAssetUrl, buildType, tag, flutterVersion? }
+#   Web to APK    -> payload: { mode:"url", url, appName, iconUrl }
+#
+#   Artifact hasil: apk-<jobId>
 
 on:
   workflow_dispatch:
     inputs:
       jobId:
+        description: 'Job ID from Bot'
         required: true
       userId:
-        required: false
-        default: "0"
+        description: 'User ID'
+        required: true
       payload:
+        description: 'Build Payload (JSON)'
         required: true
 
 permissions:
   contents: read
 
+concurrency:
+  group: build-${{ github.event.inputs.jobId }}
+  cancel-in-progress: false
+
 jobs:
-  # Tentukan runner sesuai platform (Windows -> windows, Mac/iOS -> macos, sisanya ubuntu)
-  plan:
-    runs-on: ubuntu-latest
-    outputs:
-      platform: ${{ steps.p.outputs.platform }}
-      runner: ${{ steps.p.outputs.runner }}
-    steps:
-      - id: p
-        env:
-          PAYLOAD: ${{ github.event.inputs.payload }}
-        run: |
-          printf '%s' "$PAYLOAD" | jq -e . > /dev/null || { echo "::error::payload bukan JSON valid"; exit 1; }
-          PLATFORM=$(printf '%s' "$PAYLOAD" | jq -r '.platform // "android"' | tr -d '\r\n')
-          case "$PLATFORM" in
-            android|linux) RUNNER=ubuntu-latest;;
-            windows)       RUNNER=windows-latest;;
-            macos|ios)     RUNNER=macos-latest;;
-            *) echo "::error::platform '$PLATFORM' tidak dikenal"; exit 1;;
-          esac
-          echo "platform=$PLATFORM" >> "$GITHUB_OUTPUT"
-          echo "runner=$RUNNER" >> "$GITHUB_OUTPUT"
-
   build:
-    needs: plan
-    runs-on: ${{ needs.plan.outputs.runner }}
+    runs-on: ubuntu-latest
     timeout-minutes: 60
-    defaults:
-      run:
-        shell: bash
+    env:
+      GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.jvmargs=-Xmx4g
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout Repository
+        uses: actions/checkout@v4
 
-      - name: Parse payload
-        id: p
+      - name: Baca payload
         env:
           PAYLOAD: ${{ github.event.inputs.payload }}
         run: |
+          set -e
+          # payload lewat env (bukan di-echo langsung) supaya aman dari karakter aneh
           printf '%s' "$PAYLOAD" > payload.json
-          jq -e . payload.json > /dev/null || { echo "::error::payload bukan JSON valid"; exit 1; }
-          get() { jq -r --arg d "$2" ".$1 // \$d" payload.json | tr -d '\r\n'; }
+          jq . payload.json >/dev/null || { echo "::error::payload bukan JSON valid"; exit 1; }
 
-          ENGINE=$(get engine flutter)
-          case "$ENGINE" in
-            flutter|raylib|godot|unity) ;;
-            *) echo "::error::engine '$ENGINE' tidak dikenal"; exit 1;;
+          MODE=$(jq -r '.mode // "zip"' payload.json | tr 'A-Z' 'a-z')
+          case "$MODE" in
+            zip|url) ;;
+            *) echo "::error::mode '$MODE' tidak dikenal (harus zip atau url)"; exit 1 ;;
           esac
 
-          MODE=$(get mode zip)
-          URL=$(get url "")
-          case "$URL" in
-            https://*) ;;
-            *) echo "::error::url harus diawali https://"; exit 1;;
+          BUILD_TYPE=$(jq -r '.buildType // "release"' payload.json | tr 'A-Z' 'a-z')
+          case "$BUILD_TYPE" in
+            release|debug|profile) ;;
+            *) echo "buildType '$BUILD_TYPE' tidak dikenal, pakai release"; BUILD_TYPE=release ;;
           esac
-          if [ "$MODE" = "url" ] && [ "$ENGINE" != "flutter" ]; then
-            echo "::error::mode url (web2apk) hanya untuk engine flutter"; exit 1
-          fi
+          FLUTTER_VERSION=$(jq -r '.flutterVersion // "3.38.0"' payload.json)
 
-          BT=$(get buildType release)
-          [ "$BT" = "debug" ] || BT=release
+          echo "MODE=$MODE" >> "$GITHUB_ENV"
+          echo "BUILD_TYPE=$BUILD_TYPE" >> "$GITHUB_ENV"
+          echo "FLUTTER_VERSION=$FLUTTER_VERSION" >> "$GITHUB_ENV"
+          echo "Mode: $MODE | Build: $BUILD_TYPE | Flutter: $FLUTTER_VERSION"
 
-          PLATFORM=$(get platform android)
-          case "$PLATFORM" in
-            android|windows|linux|macos|ios) ;;
-            *) echo "::error::platform '$PLATFORM' tidak dikenal"; exit 1;;
-          esac
-          if [ "$PLATFORM" != "android" ] && [ "$ENGINE" != "flutter" ]; then
-            echo "::error::platform $PLATFORM hanya untuk engine flutter"; exit 1
-          fi
-          if [ "$MODE" = "url" ] && { [ "$PLATFORM" = "windows" ] || [ "$PLATFORM" = "linux" ]; }; then
-            echo "::error::mode url (web2apk) belum mendukung windows/linux (webview_flutter hanya android, ios, macos)"; exit 1
-          fi
-
-          GV=$(get godotVersion 4.3)
-          if ! echo "$GV" | grep -Eq '^4\.[0-9]+(\.[0-9]+)?$'; then
-            echo "::error::godotVersion harus 4.x (contoh 4.3)"; exit 1
-          fi
-
-          {
-            echo "engine=$ENGINE"
-            echo "mode=$MODE"
-            echo "url=$URL"
-            echo "buildType=$BT"
-            echo "appName=$(get appName MyApp)"
-            echo "iconUrl=$(get iconUrl "")"
-            echo "preset=$(get preset Android)"
-            echo "godotVersion=$GV"
-            echo "platform=$PLATFORM"
-          } >> "$GITHUB_OUTPUT"
-
-      # Unity image sangat besar, kosongkan disk dulu (Android SDK runner dibiarkan)
-      - name: Free disk space (Unity)
-        if: steps.p.outputs.engine == 'unity'
-        uses: jlumbroso/free-disk-space@v1.3.1
+      - name: Setup Java
+        uses: actions/setup-java@v4
         with:
-          tool-cache: true
-          android: false
-          dotnet: true
-          haskell: true
-          large-packages: false
-          swap-storage: true
+          distribution: 'zulu'
+          java-version: '17'
 
-      - uses: actions/setup-java@v4
-        if: steps.p.outputs.platform == 'android'
-        with:
-          distribution: temurin
-          java-version: 17
-
-      - name: Siapkan keystore
-        if: steps.p.outputs.platform == 'android'
-        env:
-          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
-          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASS: ${{ secrets.KEY_PASS }}
-        run: |
-          DEBUG_KS="$RUNNER_TEMP/debug.keystore"
-          keytool -genkeypair -keystore "$DEBUG_KS" -storepass android -keypass android \
-            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=Android Debug,O=Android,C=US" > /dev/null 2>&1
-          {
-            echo "DEBUG_KS=$DEBUG_KS"
-            if [ -n "$KEYSTORE_B64" ]; then
-              echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
-              echo "SIGN_KS=$RUNNER_TEMP/release.jks"
-              echo "SIGN_ALIAS=$KEY_ALIAS"
-              echo "SIGN_STORE_PASS=$KEYSTORE_PASS"
-              echo "SIGN_KEY_PASS=$KEY_PASS"
-            else
-              echo "SIGN_KS=$DEBUG_KS"
-              echo "SIGN_ALIAS=androiddebugkey"
-              echo "SIGN_STORE_PASS=android"
-              echo "SIGN_KEY_PASS=android"
-            fi
-          } >> "$GITHUB_ENV"
-
-      - name: Download & extract project
-        if: steps.p.outputs.mode == 'zip'
-        env:
-          ENGINE: ${{ steps.p.outputs.engine }}
-          URL: ${{ steps.p.outputs.url }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          # token hanya dikirim ke host GitHub
-          AUTH=()
-          case "$URL" in
-            https://api.github.com/*|https://github.com/*|https://codeload.github.com/*)
-              AUTH=(-H "Authorization: Bearer $GH_TOKEN");;
-          esac
-          curl -fsSL "${AUTH[@]}" -o src.zip "$URL"
-          mkdir extract
-          if command -v unzip > /dev/null; then unzip -q src.zip -d extract; else 7z x -y -oextract src.zip > /dev/null; fi
-
-          FIND=find
-          if [ "$RUNNER_OS" = "Windows" ]; then FIND=/usr/bin/find; fi
-          F=""
-          case "$ENGINE" in
-            flutter) F=$($FIND extract -maxdepth 3 -name pubspec.yaml -print | sed -n 1p);;
-            godot)   F=$(find extract -maxdepth 3 -name project.godot -print -quit);;
-            unity)   F=$(find extract -maxdepth 4 -path '*/ProjectSettings/ProjectVersion.txt' -print -quit);;
-            raylib)  F=$(find extract -maxdepth 4 \( -name gradlew -o -name settings.gradle -o -name settings.gradle.kts \) -print -quit);;
-          esac
-          if [ -z "$F" ]; then
-            echo "::error::Project $ENGINE tidak ditemukan di dalam zip (cek struktur project)"; exit 1
-          fi
-          ROOT=$(dirname "$F")
-          if [ "$ENGINE" = "unity" ]; then ROOT=$(dirname "$ROOT"); fi
-          mv "$ROOT" work
-
-      # ---------------------------------------------------------------- FLUTTER
-      - name: Setup Flutter
-        if: steps.p.outputs.engine == 'flutter'
+      # versi dipilih dari bot: "3.38.0", "3.35.x" (patch terbaru seri itu), atau "latest"
+      - name: Setup Flutter (versi dipilih)
+        if: env.FLUTTER_VERSION != 'latest'
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.35.7'
-          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: 'stable'
           cache: true
 
-      - name: Dependensi Linux
-        if: steps.p.outputs.platform == 'linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build libgtk-3-dev
+      - name: Setup Flutter (stable terbaru)
+        if: env.FLUTTER_VERSION == 'latest'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
 
-      - name: Siapkan project web2apk
-        if: steps.p.outputs.mode == 'url'
+      # ───────────────────────── MODE: ZIP ─────────────────────────
+      - name: Download & extract project (ZIP)
+        if: env.MODE == 'zip'
         env:
-          URL: ${{ steps.p.outputs.url }}
-          APP_NAME: ${{ steps.p.outputs.appName }}
-          PLATFORM: ${{ steps.p.outputs.platform }}
-          ICON_URL: ${{ steps.p.outputs.iconUrl }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          flutter create --platforms "$PLATFORM" --org com.web2apk --project-name webapp work
-          cd work
-          rm -rf test
-          flutter pub add webview_flutter url_launcher
+          set -e
+          ASSET_URL=$(jq -r '.zipAssetUrl // .url // empty' payload.json)
+          if [ -z "$ASSET_URL" ]; then
+            echo "::error::Tidak ada zipAssetUrl/url di payload"
+            exit 1
+          fi
 
-          cat > ../web2apk.py <<'PY'
-          import hashlib, html, json, os, re
-          from pathlib import Path
+          rm -rf project project.zip
+          mkdir -p project
 
-          url = os.environ["URL"]
-          name = os.environ["APP_NAME"].strip() or "MyApp"
+          echo "Download source project..."
+          if [[ "$ASSET_URL" == *"api.github.com"* ]]; then
+            curl -fL --retry 3 --retry-delay 3 \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/octet-stream" \
+              -o project.zip "$ASSET_URL"
+          else
+            curl -fL --retry 3 --retry-delay 3 -o project.zip "$ASSET_URL"
+          fi
 
-          def dart(v):
-              return json.dumps(v, ensure_ascii=False).replace("$", "\\$")
+          unzip -q project.zip -d project
 
-          main = """import 'package:flutter/material.dart';
-          import 'package:url_launcher/url_launcher.dart';
+          # cari pubspec.yaml terdangkal (hindari yang ada di example/ atau .symlinks)
+          PUBSPEC=$(find project -maxdepth 5 -type f -name pubspec.yaml \
+            -not -path '*/example/*' -not -path '*/.symlinks/*' -not -path '*/.dart_tool/*' \
+            | awk '{ print gsub("/","/"), $0 }' | sort -n | head -n 1 | cut -d' ' -f2-)
+
+          if [ -z "$PUBSPEC" ]; then
+            echo "::error::pubspec.yaml tidak ditemukan di dalam ZIP. Pastikan ini project Flutter yang valid."
+            find project -maxdepth 3
+            exit 1
+          fi
+
+          PROJECT_ROOT=$(cd "$(dirname "$PUBSPEC")" && pwd)
+          echo "PROJECT_ROOT=$PROJECT_ROOT" >> "$GITHUB_ENV"
+          echo "Project root: $PROJECT_ROOT"
+
+          if [ ! -d "$PROJECT_ROOT/android" ]; then
+            echo "::error::Folder android/ tidak ada. Project ini tidak bisa di-build jadi APK."
+            exit 1
+          fi
+
+      # ───────────────────────── MODE: URL (Web to APK) ─────────────────────────
+      - name: Buat project WebView (Web to APK)
+        if: env.MODE == 'url'
+        run: |
+          set -e
+
+          PROJECT_NAME=$(python3 - <<'PY'
+          import json, re, unicodedata
+          p = json.load(open('payload.json', encoding='utf-8'))
+          n = (p.get('appName') or 'Web App')
+          s = unicodedata.normalize('NFKD', n).encode('ascii', 'ignore').decode().lower()
+          s = re.sub(r'[^a-z0-9]', '', s)[:20] or 'app'
+          print('w2a_' + s)
+          PY
+          )
+          echo "Nama package: com.web2apk.$PROJECT_NAME"
+
+          rm -rf project
+          mkdir -p project
+          cd project
+          flutter create --org com.web2apk --project-name "$PROJECT_NAME" --platforms android app
+          cd app
+          echo "PROJECT_ROOT=$PWD" >> "$GITHUB_ENV"
+
+          flutter pub add webview_flutter
+
+          # ---- lib/main.dart ----
+          cat > lib/main.dart <<'DART'
+          import 'package:flutter/material.dart';
+          import 'package:flutter/services.dart';
           import 'package:webview_flutter/webview_flutter.dart';
 
-          const appName = __NAME__;
-          const startUrl = __URL__;
+          const String kStartUrl = __URL__;
+          const String kAppTitle = __TITLE__;
 
-          void main() => runApp(const MaterialApp(
-                title: appName,
-                debugShowCheckedModeBanner: false,
-                home: WebPage(),
-              ));
-
-          class WebPage extends StatefulWidget {
-            const WebPage({super.key});
-            @override
-            State<WebPage> createState() => _WebPageState();
+          void main() {
+            WidgetsFlutterBinding.ensureInitialized();
+            runApp(const WebApp());
           }
 
-          class _WebPageState extends State<WebPage> {
-            late final WebViewController controller;
-            int progress = 0;
-            bool failed = false;
+          class WebApp extends StatelessWidget {
+            const WebApp({super.key});
+
+            @override
+            Widget build(BuildContext context) {
+              return MaterialApp(
+                title: kAppTitle,
+                debugShowCheckedModeBanner: false,
+                theme: ThemeData(useMaterial3: true, colorSchemeSeed: Colors.blue),
+                home: const WebScreen(),
+              );
+            }
+          }
+
+          class WebScreen extends StatefulWidget {
+            const WebScreen({super.key});
+
+            @override
+            State<WebScreen> createState() => _WebScreenState();
+          }
+
+          class _WebScreenState extends State<WebScreen> {
+            late final WebViewController _controller;
+            int _progress = 0;
+            bool _error = false;
 
             @override
             void initState() {
               super.initState();
-              controller = WebViewController()
+              _controller = WebViewController()
                 ..setJavaScriptMode(JavaScriptMode.unrestricted)
-                ..setNavigationDelegate(NavigationDelegate(
-                  onPageStarted: (_) => setState(() => failed = false),
-                  onProgress: (p) => setState(() => progress = p),
-                  onWebResourceError: (e) {
-                    if (e.isForMainFrame ?? false) setState(() => failed = true);
-                  },
-                  onNavigationRequest: (request) {
-                    final uri = Uri.tryParse(request.url);
-                    if (uri == null || ['http', 'https', 'about', 'data'].contains(uri.scheme)) {
-                      return NavigationDecision.navigate;
-                    }
-                    launchUrl(uri, mode: LaunchMode.externalApplication)
-                        .catchError((_) => false);
-                    return NavigationDecision.prevent;
-                  },
-                ))
-                ..loadRequest(Uri.parse(startUrl));
+                ..setNavigationDelegate(
+                  NavigationDelegate(
+                    onProgress: (p) {
+                      if (mounted) setState(() => _progress = p);
+                    },
+                    onPageStarted: (_) {
+                      if (mounted) setState(() => _error = false);
+                    },
+                    onWebResourceError: (e) {
+                      if (mounted && (e.isForMainFrame ?? true)) {
+                        setState(() => _error = true);
+                      }
+                    },
+                  ),
+                )
+                ..loadRequest(Uri.parse(kStartUrl));
+            }
+
+            Future<void> _reload() async {
+              setState(() => _error = false);
+              await _controller.loadRequest(Uri.parse(kStartUrl));
             }
 
             @override
@@ -292,352 +235,138 @@ jobs:
                 canPop: false,
                 onPopInvokedWithResult: (didPop, _) async {
                   if (didPop) return;
-                  if (await controller.canGoBack()) {
-                    await controller.goBack();
+                  if (await _controller.canGoBack()) {
+                    await _controller.goBack();
                   } else {
-                    await SystemNavigator.pop();
+                    SystemNavigator.pop();
                   }
                 },
                 child: Scaffold(
                   body: SafeArea(
-                    child: Stack(children: [
-                      WebViewWidget(controller: controller),
-                      if (progress < 100) LinearProgressIndicator(value: progress / 100),
-                      if (failed)
-                        ColoredBox(
-                          color: Colors.white,
-                          child: Center(
-                            child: FilledButton(
-                              onPressed: () {
-                                setState(() => failed = false);
-                                controller.loadRequest(Uri.parse(startUrl));
-                              },
-                              child: const Text('Gagal memuat. Coba lagi'),
+                    child: Stack(
+                      children: [
+                        if (_error)
+                          Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(Icons.wifi_off, size: 56),
+                                const SizedBox(height: 12),
+                                const Text('Gagal memuat halaman'),
+                                const SizedBox(height: 12),
+                                FilledButton(
+                                  onPressed: _reload,
+                                  child: const Text('Coba lagi'),
+                                ),
+                              ],
                             ),
-                          ),
-                        ),
-                    ]),
+                          )
+                        else
+                          WebViewWidget(controller: _controller),
+                        if (_progress < 100 && !_error)
+                          LinearProgressIndicator(value: _progress / 100),
+                      ],
+                    ),
                   ),
                 ),
               );
             }
           }
-          """
-          main = main.replace("import 'package:url_launcher", "import 'package:flutter/services.dart';\nimport 'package:url_launcher")
-          main = main.replace("__NAME__", dart(name)).replace("__URL__", dart(url))
-          Path("lib/main.dart").write_text(main, encoding="utf-8")
+          DART
 
-          platform = os.environ["PLATFORM"]
+          # isi URL & judul ke main.dart (di-escape supaya aman untuk string Dart)
+          python3 - <<'PY'
+          import json, re
+          p = json.load(open('../../payload.json', encoding='utf-8'))
+          url = (p.get('url') or '').strip()
+          if not re.match(r'^https?://', url):
+              url = 'https://' + url
+          title = (p.get('appName') or 'Web App').strip() or 'Web App'
 
-          if platform == "android":
-              manifest = Path("android/app/src/main/AndroidManifest.xml")
-              x = manifest.read_text(encoding="utf-8")
-              label = html.escape(name.replace("\\", "").replace("'", "\u2019"))
-              if label.startswith(("@", "?")):
-                  label = "\\" + label
-              x = re.sub(r'android:label="[^"]*"', lambda m: 'android:label="' + label + '"', x, count=1)
-              x = x.replace("<application", '<uses-permission android:name="android.permission.INTERNET"/>\n    <application', 1)
-              manifest.write_text(x, encoding="utf-8")
+          def dart_str(v):
+              return json.dumps(v, ensure_ascii=False).replace('$', '\\$')
 
-              # package unik per website + nama, supaya APK beda tidak saling menimpa
-              app_id = "com.web2apk.a" + hashlib.sha1((url + name).encode()).hexdigest()[:10]
-              gradle = Path("android/app/build.gradle.kts")
-              g, n = re.subn(r'applicationId = "[^"]*"', 'applicationId = "' + app_id + '"', gradle.read_text())
-              if n != 1:
-                  raise SystemExit("applicationId tidak ditemukan")
-              gradle.write_text(g)
-
-          elif platform == "ios":
-              plist = Path("ios/Runner/Info.plist")
-              t = plist.read_text(encoding="utf-8")
-              esc = html.escape(name)
-              t = re.sub(r"(<key>CFBundleDisplayName</key>\s*<string>)[^<]*(</string>)",
-                         lambda m: m.group(1) + esc + m.group(2), t, count=1)
-              plist.write_text(t, encoding="utf-8")
-
-          elif platform == "macos":
-              # tanpa izin ini WebView di macOS tidak bisa akses internet (sandbox)
-              for f in ("DebugProfile", "Release"):
-                  ent = Path("macos/Runner/" + f + ".entitlements")
-                  e = ent.read_text(encoding="utf-8")
-                  if "network.client" not in e:
-                      e = e.replace("</dict>", "\t<key>com.apple.security.network.client</key>\n\t<true/>\n</dict>", 1)
-                  ent.write_text(e, encoding="utf-8")
-              cfg = Path("macos/Runner/Configs/AppInfo.xcconfig")
-              safe = re.sub(r"[^A-Za-z0-9 _-]", "", name).strip() or "MyApp"
-              c = re.sub(r"PRODUCT_NAME = .*", lambda m: "PRODUCT_NAME = " + safe, cfg.read_text(encoding="utf-8"), count=1)
-              cfg.write_text(c, encoding="utf-8")
+          s = open('lib/main.dart', encoding='utf-8').read()
+          s = s.replace('__URL__', dart_str(url)).replace('__TITLE__', dart_str(title))
+          open('lib/main.dart', 'w', encoding='utf-8').write(s)
+          print('URL:', url, '| Judul:', title)
           PY
-          python3 ../web2apk.py
 
+          # ---- AndroidManifest: internet, http, nama app ----
+          python3 - <<'PY'
+          import json, re, html
+          p = json.load(open('../../payload.json', encoding='utf-8'))
+          name = (p.get('appName') or 'Web App').strip() or 'Web App'
+          mf = 'android/app/src/main/AndroidManifest.xml'
+          s = open(mf, encoding='utf-8').read()
+          s = re.sub(r'android:label="[^"]*"', 'android:label="%s"' % html.escape(name, quote=True), s, count=1)
+          if 'android.permission.INTERNET' not in s:
+              s = s.replace('<application', '<uses-permission android:name="android.permission.INTERNET"/>\n    <application', 1)
+          if 'usesCleartextTraffic' not in s:
+              s = s.replace('<application', '<application android:usesCleartextTraffic="true"', 1)
+          open(mf, 'w', encoding='utf-8').write(s)
+          print('Manifest diperbarui')
+          PY
+
+          # ---- Icon (opsional, kalau gagal pakai icon default) ----
+          ICON_URL=$(jq -r '.iconUrl // empty' ../../payload.json)
           if [ -n "$ICON_URL" ]; then
+            echo "Pasang icon custom..."
             mkdir -p assets
-            RE='^https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/?]+)$'
-            if [[ "$ICON_URL" =~ $RE ]]; then
-              # lewat gh supaya repo private juga bisa
-              gh release download "${BASH_REMATCH[2]}" -R "${BASH_REMATCH[1]}" -p "${BASH_REMATCH[3]}" -O icon_input
-            else
-              curl -fsSL -o icon_input "$ICON_URL"
-            fi
-            file icon_input || true
-            # ImageMagick tidak selalu terpasang di runner (ubuntu-latest terbaru tidak menyertakannya)
-            if ! command -v convert > /dev/null && ! command -v magick > /dev/null; then
-              if [ "$RUNNER_OS" = "macOS" ]; then
-                brew install imagemagick
+            if curl -fL --proto '=http,https' --retry 2 -o assets/icon.src "$ICON_URL"; then
+              if command -v convert >/dev/null 2>&1; then
+                convert "assets/icon.src[0]" -resize 512x512 assets/icon.png || cp assets/icon.src assets/icon.png
               else
-                sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get update -qq
-                sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get install -y -qq imagemagick
+                cp assets/icon.src assets/icon.png
               fi
-            fi
-            IM=convert
-            command -v convert > /dev/null || IM=magick
-            # kalau icon gagal diproses, build tetap lanjut dengan icon bawaan Flutter (alasannya tertulis di log)
-            if $IM 'icon_input[0]' -resize '1024x1024^' -gravity center -extent 1024x1024 PNG32:assets/icon.png \
-               && printf '%s\n' 'flutter_launcher_icons:' "  $PLATFORM: true" '  image_path: assets/icon.png' '  remove_alpha_ios: true' > flutter_launcher_icons.yaml \
-               && flutter pub add dev:flutter_launcher_icons \
-               && dart run flutter_launcher_icons; then
-              echo "Icon terpasang"
+              rm -f assets/icon.src
+              flutter pub add --dev flutter_launcher_icons
+              cat >> pubspec.yaml <<'YML'
+
+          flutter_launcher_icons:
+            android: true
+            ios: false
+            image_path: "assets/icon.png"
+          YML
+              dart run flutter_launcher_icons || echo "::warning::Gagal memasang icon custom, pakai icon default"
             else
-              echo "::warning::Icon gagal diproses, memakai icon bawaan Flutter"
+              echo "::warning::Icon tidak bisa diunduh, pakai icon default"
             fi
           fi
-          
-      - name: Patch Gradle wrapper (Flutter Android)
-        if: steps.p.outputs.engine == 'flutter' && steps.p.outputs.platform == 'android' && steps.p.outputs.mode == 'zip'
-        working-directory: work
+
+      # ───────────────────────── BUILD (dua mode) ─────────────────────────
+      - name: Pub get
         run: |
-          W=android/gradle/wrapper/gradle-wrapper.properties
-          if [ -f "$W" ]; then
-            sed -i -E 's#gradle-[0-9.]+-(all|bin)\.zip#gradle-8.14-all.zip#' "$W"
-            grep distributionUrl "$W"
-          fi
-          # AGP 9+ butuh DSL baru; turunkan ke 8.11.1 kalau project memakainya
-          for f in android/settings.gradle.kts android/settings.gradle; do
-            [ -f "$f" ] && sed -i -E 's#(com\.android\.application"?\)? *version *"?)9\.[0-9.]+#\18.11.1#' "$f"
-          done
-          
-      - name: Build APK (Flutter)
-        if: steps.p.outputs.engine == 'flutter' && steps.p.outputs.platform == 'android'
-        working-directory: work
-        env:
-          BUILD_TYPE: ${{ steps.p.outputs.buildType }}
-        run: |
+          set -e
+          cd "$PROJECT_ROOT"
+          flutter --version
           flutter pub get
-          if [ "$BUILD_TYPE" = "debug" ]; then
-            flutter build apk --debug
-            echo "APK_PATH=$PWD/build/app/outputs/flutter-apk/app-debug.apk" >> "$GITHUB_ENV"
-          else
-            flutter build apk --release --target-platform android-arm64
-            echo "APK_PATH=$PWD/build/app/outputs/flutter-apk/app-release.apk" >> "$GITHUB_ENV"
-          fi
 
-      - name: Build ${{ steps.p.outputs.platform }} (Flutter)
-        if: steps.p.outputs.engine == 'flutter' && steps.p.outputs.platform != 'android'
-        working-directory: work
-        env:
-          PLATFORM: ${{ steps.p.outputs.platform }}
+      - name: Build APK
         run: |
-          # project zip lama mungkin belum punya folder platformnya
-          [ -d "$PLATFORM" ] || flutter create --platforms="$PLATFORM" .
-          flutter pub get
-          OUT="$GITHUB_WORKSPACE/out"
-          mkdir -p "$OUT"
-          case "$PLATFORM" in
-            windows)
-              flutter build windows --release
-              cd build/windows/x64/runner/Release
-              7z a -tzip "$OUT/app-windows.zip" . > /dev/null;;
-            linux)
-              flutter build linux --release
-              tar -czf "$OUT/app-linux.tar.gz" -C build/linux/x64/release/bundle .;;
-            macos)
-              flutter build macos --release
-              ditto -c -k --sequesterRsrc --keepParent build/macos/Build/Products/Release/*.app "$OUT/app-macos.zip";;
-            ios)
-              # IPA tanpa tanda tangan: harus di-sign ulang (AltStore / Sideloadly) sebelum bisa dipasang
-              flutter build ios --release --no-codesign
-              mkdir Payload
-              cp -R build/ios/iphoneos/Runner.app Payload/
-              zip -qry "$OUT/app-ios.ipa" Payload;;
-          esac
+          set -e
+          cd "$PROJECT_ROOT"
+          flutter build apk --${BUILD_TYPE} --no-tree-shake-icons
 
-      # ----------------------------------------------------------------- RAYLIB
-      # Project raylib harus sudah berupa project Android Gradle (ada gradlew / settings.gradle)
-      - name: Build APK (raylib)
-        if: steps.p.outputs.engine == 'raylib'
-        working-directory: work
-        env:
-          BUILD_TYPE: ${{ steps.p.outputs.buildType }}
+      - name: Locate APK
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-          if [ -f gradlew ]; then chmod +x gradlew; GR=./gradlew; else GR=gradle; fi
-          if [ "$BUILD_TYPE" = "debug" ]; then
-            $GR --no-daemon assembleDebug
-          else
-            $GR --no-daemon assembleRelease
+          set -e
+          APK_PATH=$(find "$PROJECT_ROOT/build/app/outputs" -type f -name "*.apk" -path "*flutter-apk*" | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            APK_PATH=$(find "$PROJECT_ROOT/build" -type f -name "*.apk" | head -n 1)
           fi
-          APK=$(find . -path "*/build/outputs/apk/*" -path "*/$BUILD_TYPE/*" -name "*.apk" -not -path "*androidTest*" -print -quit)
-          if [ -z "$APK" ]; then echo "::error::APK gradle tidak ditemukan"; exit 1; fi
-          echo "APK_PATH=$PWD/${APK#./}" >> "$GITHUB_ENV"
-
-      # ------------------------------------------------------------------ GODOT
-            # export_presets.cfg dibuat otomatis kalau project belum punya
-      - name: Install Godot + export templates
-        if: steps.p.outputs.engine == 'godot'
-        env:
-          GV: ${{ steps.p.outputs.godotVersion }}
-        run: |
-          TAG="${GV}-stable"
-          BASE="https://github.com/godotengine/godot/releases/download/${TAG}"
-          curl -fsSL -o godot.zip "$BASE/Godot_v${TAG}_linux.x86_64.zip"
-          curl -fsSL -o tpl.tpz "$BASE/Godot_v${TAG}_export_templates.tpz"
-          unzip -q godot.zip -d godot_bin
-          sudo install -m 755 "godot_bin/Godot_v${TAG}_linux.x86_64" /usr/local/bin/godot
-          TPL_DIR="$HOME/.local/share/godot/export_templates/${GV}.stable"
-          mkdir -p "$TPL_DIR"
-          unzip -q tpl.tpz -d tpl
-          mv tpl/templates/* "$TPL_DIR/"
-
-          MM=$(echo "$GV" | cut -d. -f1,2)
-          mkdir -p "$HOME/.config/godot"
-          for f in "editor_settings-4.tres" "editor_settings-${MM}.tres"; do
-            cat > "$HOME/.config/godot/$f" <<EOF
-          [gd_resource type="EditorSettings" format=3]
-
-          [resource]
-          export/android/java_sdk_path = "$JAVA_HOME"
-          export/android/android_sdk_path = "$ANDROID_HOME"
-          export/android/debug_keystore = "$DEBUG_KS"
-          export/android/debug_keystore_user = "androiddebugkey"
-          export/android/debug_keystore_pass = "android"
-          EOF
-          done
-
-      - name: Build APK (Godot)
-        if: steps.p.outputs.engine == 'godot'
-        env:
-          BUILD_TYPE: ${{ steps.p.outputs.buildType }}
-          PRESET: ${{ steps.p.outputs.preset }}
-        run: |
-          # Kalau project tidak menyertakan export_presets.cfg, buat otomatis preset Android standar
-          if [ ! -f work/export_presets.cfg ]; then
-            echo "::warning::export_presets.cfg tidak ada di project, membuat preset Android otomatis (nama: $PRESET)"
-            PKG="com.lutpii.g$(printf '%s' "${{ github.event.inputs.jobId }}" | tr -dc 'a-z0-9' | cut -c1-12)"
-            cat > work/export_presets.cfg <<EOF
-          [preset.0]
-
-          name="$PRESET"
-          platform="Android"
-          runnable=true
-          advanced_options=false
-          dedicated_server=false
-          custom_features=""
-          export_filter="all_resources"
-          include_filter=""
-          exclude_filter=""
-          export_path=""
-          encryption_include_filters=""
-          encryption_exclude_filters=""
-          encrypt_pck=false
-          encrypt_directory=false
-
-          [preset.0.options]
-
-          custom_template/debug=""
-          custom_template/release=""
-          gradle_build/use_gradle_build=false
-          architectures/armeabi-v7a=true
-          architectures/arm64-v8a=true
-          architectures/x86=false
-          architectures/x86_64=false
-          version/code=1
-          version/name="1.0"
-          package/unique_name="$PKG"
-          package/name=""
-          package/signed=true
-          package/app_category=2
-          package/show_as_launcher_app=false
-          launcher_icons/main_192x192=""
-          launcher_icons/adaptive_foreground_432x432=""
-          launcher_icons/adaptive_background_432x432=""
-          screen/immersive_mode=true
-          permissions/internet=true
-          EOF
+          if [ -z "$APK_PATH" ]; then
+            echo "::error::File .apk tidak ditemukan setelah build."
+            find "$PROJECT_ROOT/build" -maxdepth 6 2>/dev/null || true
+            exit 1
           fi
-          if ! grep -q "^name=\"$PRESET\"" work/export_presets.cfg; then
-            echo "::error::Preset '$PRESET' tidak ditemukan di export_presets.cfg (cek nama preset)."; exit 1
-          fi
-          mkdir -p godot_out
-          export GODOT_ANDROID_KEYSTORE_RELEASE_PATH="$SIGN_KS"
-          export GODOT_ANDROID_KEYSTORE_RELEASE_USER="$SIGN_ALIAS"
-          export GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD="$SIGN_STORE_PASS"
-          timeout 300 godot --headless --path work --import || true
-          if [ "$BUILD_TYPE" = "debug" ]; then
-            godot --headless --path work --export-debug "$PRESET" "$PWD/godot_out/app.apk"
-          else
-            godot --headless --path work --export-release "$PRESET" "$PWD/godot_out/app.apk"
-          fi
-          if [ ! -f godot_out/app.apk ]; then echo "::error::Export Godot gagal, cek log di atas"; exit 1; fi
-          echo "APK_PATH=$PWD/godot_out/app.apk" >> "$GITHUB_ENV"
+          echo "APK_PATH=$APK_PATH" >> "$GITHUB_ENV"
+          ls -lh "$APK_PATH"
 
-      # ------------------------------------------------------------------ UNITY
-      - name: Build APK (Unity)
-        if: steps.p.outputs.engine == 'unity'
-        uses: game-ci/unity-builder@v4
-        env:
-          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
-          UNITY_SERIAL: ${{ secrets.UNITY_SERIAL }}
-          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
-          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
-        with:
-          projectPath: work
-          unityVersion: auto
-          targetPlatform: Android
-          androidExportType: androidPackage
-          buildName: app
-          buildsPath: build
-          versioning: None
-          allowDirtyBuild: true
-
-      - name: Ambil APK Unity
-        if: steps.p.outputs.engine == 'unity'
-        run: |
-          APK=$(find . -path '*/Android/*.apk' -print -quit)
-          if [ -z "$APK" ]; then echo "::error::APK Unity tidak ditemukan"; exit 1; fi
-          echo "APK_PATH=$PWD/${APK#./}" >> "$GITHUB_ENV"
-
-      # ----------------------------------------------------------------- OUTPUT
-      - name: Siapkan output
-        if: steps.p.outputs.platform == 'android'
-        env:
-          BUILD_TYPE: ${{ steps.p.outputs.buildType }}
-        run: |
-          if [ ! -f "$APK_PATH" ]; then echo "::error::APK hasil build tidak ditemukan"; exit 1; fi
-          mkdir -p out
-          if [ "$BUILD_TYPE" = "debug" ]; then
-            cp "$APK_PATH" out/app.apk
-          else
-            BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-            "$BT/zipalign" -p -f 4 "$APK_PATH" aligned.apk
-            "$BT/apksigner" sign --ks "$SIGN_KS" --ks-key-alias "$SIGN_ALIAS" \
-              --ks-pass env:SIGN_STORE_PASS --key-pass env:SIGN_KEY_PASS \
-              --out out/app.apk aligned.apk
-          fi
-
-      - uses: actions/upload-artifact@v4
-        if: steps.p.outputs.platform == 'android'
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
         with:
           name: apk-${{ github.event.inputs.jobId }}
-          path: out/app.apk
-          retention-days: 1
+          path: ${{ env.APK_PATH }}
           if-no-files-found: error
-
-      # platform selain android: nama artifact beda supaya tidak tertukar dengan apk-<jobId>
-      - uses: actions/upload-artifact@v4
-        if: steps.p.outputs.platform != 'android'
-        with:
-          name: ${{ steps.p.outputs.platform }}-${{ github.event.inputs.jobId }}
-          path: out/*
           retention-days: 1
-          if-no-files-found: error
-          
